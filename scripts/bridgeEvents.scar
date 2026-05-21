@@ -27,7 +27,7 @@ BRIDGE_CHECK_INTERVAL    = 2     -- seconds
 BRIDGE_BUFF_HP           = 1.10  -- per-bridge HP multiplier on enemy military
 BRIDGE_BUFF_DAMAGE       = 1.10  -- per-bridge damage multiplier on enemy military
 
--- Rogue champion blueprints — civ-independent, guaranteed to exist
+-- Rogue champion blueprints - civ-independent, guaranteed to exist
 -- (from Crucible's championBPs list in functions.scar).
 BRIDGE_BP_SPEAR_CHAMP    = "unit_spearman_champion_rogue"
 BRIDGE_BP_HORSEMAN_CHAMP = "unit_horseman_champion_rogue"

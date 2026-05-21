@@ -39,10 +39,10 @@ This is where the four scripts go.
 
 From `scripts/` in this repo, drop these into the scenario folder above:
 
-- `scenario_entry.scar`  — launcher script (you'll rename this)
-- `teamBoons.scar`       — boon definitions, helpers, GE handlers, debug heartbeat
-- `teamBoonVote.scar`    — XAML panel + network event + vote tally
-- `bridgeEvents.scar`    — bridge-crossing ambush system
+- `scenario_entry.scar`  - launcher script (you'll rename this)
+- `teamBoons.scar`       - boon definitions, helpers, GE handlers, debug heartbeat
+- `teamBoonVote.scar`    - XAML panel + network event + vote tally
+- `bridgeEvents.scar`    - bridge-crossing ambush system
 
 ### 3. Rename the entry script
 
@@ -57,7 +57,7 @@ scenario's base name.
 | `Cú Chulainn.scenario` | `Cú Chulainn.scar` |
 
 The other three files (`teamBoons.scar`, `teamBoonVote.scar`,
-`bridgeEvents.scar`) keep their names — they're imported by relative
+`bridgeEvents.scar`) keep their names - they're imported by relative
 path from the entry script.
 
 After renaming, your scenario folder looks like:
@@ -108,7 +108,7 @@ In the Content Editor:
    Mods menu.
 3. Create a Custom Game / Skirmish:
    - **Map:** your map
-   - **Game Mode / Win Condition:** **Coop Crucible** (this is mandatory —
+   - **Game Mode / Win Condition:** **Coop Crucible** (this is mandatory -
      without it the team-vote scripts won't find the Crucible globals they
      depend on and will silently fail)
 4. Start the match.
@@ -137,7 +137,7 @@ When you're ready to share:
    nothing happens (and the warnings.log will fill with nil-call errors).
 
 For mod.io discoverability among Crucible players, include "Crucible" in
-the description — that's how Coop Crucible map seekers find compatible
+the description - that's how Coop Crucible map seekers find compatible
 maps in the in-game browser.
 
 ## Verification
@@ -156,9 +156,9 @@ team-boon scripts. If you do see errors, see
 
 ## What's NOT in this repo
 
-- Your actual scenario file (`.scenario`) — that's specific to your map
-- Map terrain, prefab data, overrides, etc. — same
-- A working `.sga` build — you produce that by rebuilding in the Content
+- Your actual scenario file (`.scenario`) - that's specific to your map
+- Map terrain, prefab data, overrides, etc. - same
+- A working `.sga` build - you produce that by rebuilding in the Content
   Editor after adding the scripts
 
 The repo is just the layer that sits on top of any Crucible-compatible map.

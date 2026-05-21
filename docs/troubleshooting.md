@@ -12,7 +12,7 @@ boon "should be working" but isn't, scan here first.
    - Engine-level errors land here
    - `*FATAL SCAR ERROR:` lines give you the file, line number, and Lua
      call stack
-2. **In-game event cues** — your only real-time debugging surface
+2. **In-game event cues** - your only real-time debugging surface
    - `print()` does NOT write to `warnings.log` from scenario scripts
    - Use `UI_CreateEventCueClickable(-1, 30, 0, 30, "DBG: ...", ...)`
      to surface state at runtime
@@ -23,7 +23,7 @@ In `warnings.log`:
 
 | Search | Means |
 |---|---|
-| `FATAL SCAR ERROR` | A real error — copy the file/line/message |
+| `FATAL SCAR ERROR` | A real error - copy the file/line/message |
 | `attempt to call a nil value` | A global the script expects is missing (usually a Crucible global called before cardinal.scar loaded) |
 | `LoadWinCondition: - [winconditions\main] succeeded` | Crucible's win condition loaded |
 | `Loading step: [Scenario Lua System]` | Your scenario script attached |
@@ -36,7 +36,7 @@ In `warnings.log`:
 statement in `teamBoonVote.scar` or your entry script references a Crucible
 global before cardinal.scar has loaded.
 
-We hit this with `Network_RegisterEvent("teamVoteEvent")` at file top-level —
+We hit this with `Network_RegisterEvent("teamVoteEvent")` at file top-level -
 the function doesn't exist yet at scenario-script load time.
 
 **Fix:** never reference Crucible globals at the top level. Put them inside
@@ -49,7 +49,7 @@ must be a signed int (`-1` for broadcast, or a player ID). Passing a
 player handle (userdata) crashes.
 
 **Fix:** use `-1` (broadcast to all) for almost everything. Crucible's
-own code does the same — it never addresses cues to specific players via
+own code does the same - it never addresses cues to specific players via
 the first param. For per-player visibility, gate via Game_GetLocalPlayer()
 inside the cue handler instead.
 
@@ -62,7 +62,7 @@ Affects:
 - `Rule_AddInterval(callback, seconds)`
 - `Rule_AddOneShot(callback, delay)`
 - `Rule_AddGlobalEvent(callback, event)`
-- `UI_CreateCommand("name")` — the name must reference a global function
+- `UI_CreateCommand("name")` - the name must reference a global function
 
 **Fix:** always declare callbacks as named globals.
 
@@ -79,13 +79,13 @@ Rule_AddOneShot(deferredDoStuff, 10)
 
 Most likely:
 
-1. **Wrong modifier string** — only the verified strings in
+1. **Wrong modifier string** - only the verified strings in
    [adding-boons.md](adding-boons.md#verified-modifier-string-reference)
    actually do anything. Unknown strings silently no-op.
-2. **Damage or range buff** — `Modifier_Create` doesn't expose persistent
+2. **Damage or range buff** - `Modifier_Create` doesn't expose persistent
    modifiers for these. You need the GE_BuildItemComplete hook approach.
    See adding-boons.md example 4.
-3. **Apply ran but for 0 defenders** — `defenderIDs()` returned empty.
+3. **Apply ran but for 0 defenders** - `defenderIDs()` returned empty.
    Use a debug cue to verify the list length.
 
 ### `defenderIDs()` returns 0 players
@@ -125,7 +125,7 @@ The handle prints as `plyr_mt: 0x...`. It works as the first arg to:
 
 It does NOT work as the first arg to:
 
-- `UI_CreateEventCueClickable(handle, ...)` ✗ — expects signed int
+- `UI_CreateEventCueClickable(handle, ...)` ✗ - expects signed int
 
 This is the only case we found where the engine is strict about int vs
 handle.
@@ -239,7 +239,7 @@ or by `tostring(handle)`.
 - Check `warnings.log` for a "TeamBoon UI failed:" red cue (pcall safety
   net we added catches XAML parse errors and surfaces them)
 - The XAML uses `pack://application:,,,ui/Resources/HUDResources.xaml`
-  for styles — that's a vanilla AOE4 resource and should always be
+  for styles - that's a vanilla AOE4 resource and should always be
   available, but a malformed binding can render the panel invisible
 
 ### Multiple scenarios using this library in the same lobby
@@ -257,5 +257,5 @@ the scenario entry. The boon vote system itself is generic.
 
 - Open an issue at the GitHub repo with `warnings.log` contents from the
   failing session
-- Crucible itself is well-documented via SunRunner's Discord — many
+- Crucible itself is well-documented via SunRunner's Discord - many
   patterns we use here are documented there too

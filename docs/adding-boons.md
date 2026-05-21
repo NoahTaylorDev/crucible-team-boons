@@ -122,7 +122,7 @@ grantTeamBoon[N] = function(playerIDs)
 end
 ```
 
-Squad blueprint names — look in
+Squad blueprint names - look in
 [Crucible's `gameplay/functions.scar`](https://github.com/...) (`championBPs`
 list) or `gameplay/units.scar` for inspiration. They follow patterns like
 `unit_<type>_<age>_<civ_suffix>` for civ units and
@@ -167,12 +167,12 @@ end
 ```
 
 Available `setUnitMods` flag keys (handled by the existing GE handler):
-- `meleeDamage` — `Modify_WeaponDamage` for `isMeleeInf(squad)`
-- `archerRange` — `Modify_WeaponRange` for `isRangedInf(squad)`
-- `rangedDamage` — `Modify_WeaponDamage` for `isRangedInf(squad)`
-- `cavDamage` — `Modify_WeaponDamage` for `isCav(squad)`
-- `allMilDamage` — `Modify_WeaponDamage` for any military squad
-- `villagerDamage` — `Modify_WeaponDamage` for villagers
+- `meleeDamage` - `Modify_WeaponDamage` for `isMeleeInf(squad)`
+- `archerRange` - `Modify_WeaponRange` for `isRangedInf(squad)`
+- `rangedDamage` - `Modify_WeaponDamage` for `isRangedInf(squad)`
+- `cavDamage` - `Modify_WeaponDamage` for `isCav(squad)`
+- `allMilDamage` - `Modify_WeaponDamage` for any military squad
+- `villagerDamage` - `Modify_WeaponDamage` for villagers
 
 To add a new flag (e.g., `monkHealRange`), extend the handler in
 `teamBoons.scar` to check for the flag and run the appropriate `Modify_*`
@@ -231,7 +231,7 @@ end
 ```
 
 For outposts (built dynamically), you'd also need a
-`GE_ConstructionComplete` hook to catch new ones — see Crucible's
+`GE_ConstructionComplete` hook to catch new ones - see Crucible's
 `onConstructionComplete` (boonsystem.scar:510) for the pattern.
 
 ### 7. Recurring effects (heal aura, periodic spawn, etc.)
@@ -309,9 +309,9 @@ That's it. The scanner takes care of iteration and de-duplication.
 
 ### 9. Event-driven boon (GE_EntityKilled / GE_ConstructionComplete)
 
-For boons that react to in-game events — e.g., "gain resources when an
+For boons that react to in-game events - e.g., "gain resources when an
 enemy keep dies" (Bounty Hunter), or "buff your wonder when an enemy
-unit dies near it" — use the engine's global event hooks.
+unit dies near it" - use the engine's global event hooks.
 
 ```lua
 {
@@ -362,7 +362,7 @@ Available global events Crucible registers (and you can register more):
 | `GE_EntityKilled` | `context.victim`, `context.killer`, `context.victimOwner`, `context.victimSquad` | Anything dies |
 | `GE_UpgradeComplete` | `context.executer`, `context.upgrade` | Tech researched |
 
-Register multiple handlers per event safely — they all fire.
+Register multiple handlers per event safely - they all fire.
 
 ## Verified modifier string reference
 
@@ -386,7 +386,7 @@ resource_entity_cost_stone
 ```
 
 All taken from Crucible's `boons.scar` (the source of truth). If you find
-or guess at additional strings, test them — wrong strings silently no-op,
+or guess at additional strings, test them - wrong strings silently no-op,
 they don't throw errors.
 
 ## Testing your boon
@@ -406,7 +406,7 @@ end
 ```
 
 Strip these temp hacks before publishing. (We did exactly this during
-initial dev — see git history.)
+initial dev - see git history.)
 
 ## Adding diagnostic cues
 

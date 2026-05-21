@@ -19,12 +19,12 @@ Each of `bridge1`/`bridge2`/`bridge3` triggers exactly once per game.
 
 ## Required markers
 
-Place these in your scenario editor (any SCAR-marker type works — the
+Place these in your scenario editor (any SCAR-marker type works - the
 scripts only read the position by name):
 
 | Marker | Purpose |
 |---|---|
-| `bridge1` | First bridge — mid-bridge position |
+| `bridge1` | First bridge - mid-bridge position |
 | `bridge2` | Second bridge |
 | `bridge3` | Third bridge |
 | `so1` `so2` | Spawn locations for spearman raids (Crucible's side-objective markers) |
@@ -46,7 +46,7 @@ get spearmen, so3/so4 get cavalry) and the current game time:
 | 30+ min | 12 spearman + 2 spearman champions + 1 ram | 10 horseman + 2 horseman champions + 1 ram |
 
 Champion units are Crucible's existing rogue-faction
-`unit_*_champion_rogue` blueprints — civ-independent, guaranteed to exist.
+`unit_*_champion_rogue` blueprints - civ-independent, guaranteed to exist.
 Regular units are looked up via `Cardinal_ConvertTypeToSquadBlueprint`
 for the enemy's civ, **with a fallback to champion BPs** if the type
 doesn't resolve. Worst case = all champions for the wave; best case =
@@ -81,7 +81,7 @@ That's a lot, but proportional for 8 defenders' worth of military.
 
 Each bridge crossed permanently buffs the enemy:
 
-- **+10% HP** (Modifier_Create on enemy's military EBPs — applies to
+- **+10% HP** (Modifier_Create on enemy's military EBPs - applies to
   current and all future enemy military)
 - **+10% damage** (Modify_WeaponDamage on existing enemy military
   squads; new spawns won't have this portion because the engine doesn't
@@ -117,7 +117,7 @@ BRIDGE_SPAWN_SPEC = {
 }
 ```
 
-To rebalance wave composition, edit `compositionFor()` — the per-spec,
+To rebalance wave composition, edit `compositionFor()` - the per-spec,
 per-time-tier counts table.
 
 ## Implementation notes
@@ -127,13 +127,13 @@ per-time-tier counts table.
   one bridge per tick (returning early after a successful trigger) so
   they stagger 2s apart instead of all firing at once.
 - **`Cmd_AttackMove`.** Spawned squads sit idle if you don't give orders
-  — the AI's command system doesn't always pick up newly-spawned units.
+  - the AI's command system doesn't always pick up newly-spawned units.
   We issue an `AttackMove` toward the Wonder position immediately after
   spawning each wave.
 - **Wonder position** is read from Crucible's global `Wonder` EGroup
   (populated by `spawnWonderUnits()`), with a fallback to the `posAbbey`
   marker.
-- **Per-bridge SGroup** (`bridgeEvents_ambush_bridge1`, etc.) — each
+- **Per-bridge SGroup** (`bridgeEvents_ambush_bridge1`, etc.) - each
   wave is in its own group so a later bridge's `AttackMove` doesn't
   re-route an earlier wave.
 
