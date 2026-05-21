@@ -1,0 +1,364 @@
+--______________________________________ Bridge Events ___________________________________
+--
+-- When a defender unit first crosses one of the three bridges on the map,
+-- triggers an "ambush" event:
+--   * Spawns a raider-style attack wave at each side objective marker
+--     (so1..so4). Wave size and composition scale with game time.
+--   * Applies +10% HP and +10% damage to the enemy player (stacks per
+--     bridge -- crossing all three = +30%/+30%).
+--   * Shows a high-priority popup announcing the event.
+--
+-- Each bridge triggers exactly once per game (first crossing wins).
+--
+-- Required scenario markers (placed in the Content Editor):
+--   bridge1, bridge2, bridge3       -- one per bridge, mid-bridge
+--   so1, so2, so3, so4              -- Crucible's existing side objective
+--                                      markers (these already exist on
+--                                      crafted Crucible maps)
+
+-- ----------------------------------------------------------------
+-- Tuning constants
+-- ----------------------------------------------------------------
+
+BRIDGE_MARKERS           = { "bridge1", "bridge2", "bridge3" }
+BRIDGE_SPAWN_MARKERS     = { "so1", "so2", "so3", "so4" }
+BRIDGE_DETECTION_RADIUS  = 30    -- tiles
+BRIDGE_CHECK_INTERVAL    = 2     -- seconds
+BRIDGE_BUFF_HP           = 1.10  -- per-bridge HP multiplier on enemy military
+BRIDGE_BUFF_DAMAGE       = 1.10  -- per-bridge damage multiplier on enemy military
+
+-- Rogue champion blueprints — civ-independent, guaranteed to exist
+-- (from Crucible's championBPs list in functions.scar).
+BRIDGE_BP_SPEAR_CHAMP    = "unit_spearman_champion_rogue"
+BRIDGE_BP_HORSEMAN_CHAMP = "unit_horseman_champion_rogue"
+
+-- Per-marker spec: so1/so2 are spearman-heavy raids; so3/so4 are cavalry.
+-- Add/remove markers here if you place more or fewer side-objective spots.
+BRIDGE_SPAWN_SPEC = {
+	so1 = "spearman",
+	so2 = "spearman",
+	so3 = "cavalry",
+	so4 = "cavalry",
+}
+
+BRIDGE_PLAYER_SCALE_MAX  = 8   -- cap on the linear scaling multiplier
+
+-- Number of human defenders in the match. Used to scale wave size --
+-- 8 defenders means roughly 8x as much defender military to push back,
+-- so the raid should be proportional.
+local function countDefenders()
+	local n = 0
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then n = n + 1 end
+	end
+	return n
+end
+
+-- Scaling rules:
+--   regulars: linear with defender count (1 player -> 1x, 8 -> 8x)
+--   champions: ceil(N / 2) -- they stay "elite leaders" rather than swarming
+--   rams: linear with defender count
+local function scaleByPlayers(base)
+	local n = math.min(BRIDGE_PLAYER_SCALE_MAX, math.max(1, countDefenders()))
+	local champMult = math.ceil(n / 2)
+	return {
+		spear_reg   = math.floor(base.spear_reg   * n),
+		spear_champ = math.floor(base.spear_champ * champMult),
+		horse_reg   = math.floor(base.horse_reg   * n),
+		horse_champ = math.floor(base.horse_champ * champMult),
+		ram         = math.floor(base.ram         * n),
+	}
+end
+
+-- Composition by spec + time tier. "reg" counts are regular (Cardinal-
+-- looked-up) units; "champ" counts use the rogue champion BPs above.
+-- We try Cardinal_ConvertTypeToSquadBlueprint for regulars and fall back
+-- to champions if the type doesn't resolve for the enemy's civ.
+-- Returned composition is already scaled by player count.
+local function compositionFor(spec, seconds)
+	local mins = seconds / 60
+	local base
+	if spec == "spearman" then
+		if     mins < 10 then base = { spear_reg = 5,  spear_champ = 1, horse_reg = 0,  horse_champ = 0, ram = 0 }
+		elseif mins < 20 then base = { spear_reg = 7,  spear_champ = 1, horse_reg = 0,  horse_champ = 0, ram = 0 }
+		elseif mins < 30 then base = { spear_reg = 9,  spear_champ = 2, horse_reg = 0,  horse_champ = 0, ram = 0 }
+		else                  base = { spear_reg = 12, spear_champ = 2, horse_reg = 0,  horse_champ = 0, ram = 1 }
+		end
+	elseif spec == "cavalry" then
+		if     mins < 10 then base = { spear_reg = 0,  spear_champ = 0, horse_reg = 4,  horse_champ = 1, ram = 0 }
+		elseif mins < 20 then base = { spear_reg = 0,  spear_champ = 0, horse_reg = 6,  horse_champ = 1, ram = 0 }
+		elseif mins < 30 then base = { spear_reg = 0,  spear_champ = 0, horse_reg = 8,  horse_champ = 2, ram = 0 }
+		else                  base = { spear_reg = 0,  spear_champ = 0, horse_reg = 10, horse_champ = 2, ram = 1 }
+		end
+	else
+		base = { spear_reg = 0, spear_champ = 0, horse_reg = 0, horse_champ = 0, ram = 0 }
+	end
+	return scaleByPlayers(base)
+end
+
+-- ----------------------------------------------------------------
+-- State
+-- ----------------------------------------------------------------
+
+bridgeEvents_triggered    = bridgeEvents_triggered    or {}  -- [markerName] = true
+bridgeEvents_crossedCount = bridgeEvents_crossedCount or 0   -- cumulative
+
+-- ----------------------------------------------------------------
+-- Helpers
+-- ----------------------------------------------------------------
+
+local function findEnemyPlayer()
+	-- Crucible exposes `enemy` as a global after setEnemyRed runs.
+	if enemy then return enemy end
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if not Player_IsHuman(p) then return p end
+	end
+	return nil
+end
+
+-- Get a squad blueprint for the enemy's civ, with pcall protection.
+-- Returns nil if the type doesn't resolve (e.g., mangudai for non-Mongol).
+local function safeConvertSBP(typeStr, playerHandle)
+	local ok, sbp = pcall(Cardinal_ConvertTypeToSquadBlueprint, typeStr, playerHandle, false)
+	if ok and sbp then return sbp end
+	return nil
+end
+
+-- Find the wonder's position so we can march the ambush toward it.
+-- Crucible exposes a global `Wonder` EGroup created by spawnWonderUnits;
+-- fall back to the posAbbey marker if not available.
+local function getWonderPosition()
+	if Wonder and EGroup_Count(Wonder) > 0 then
+		return EGroup_GetPosition(Wonder)
+	end
+	local m = Marker_FromName("posAbbey", "")
+	if m then return Marker_GetPosition(m) end
+	return nil
+end
+
+-- Issue an attack-move order so the wave actually engages, matching
+-- Crucible's other AI behavior. Without this, spawned squads sit idle
+-- waiting for the AI's command system to pick them up.
+local function commandWaveToAttackWonder(sg)
+	local wonderPos = getWonderPosition()
+	if not wonderPos then return end
+	if SGroup_Count(sg) == 0 then return end
+	pcall(Cmd_AttackMove, sg, wonderPos)
+end
+
+local function isAnyDefenderNear(position)
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then
+			local sg = Player_GetSquads(p)
+			local count = SGroup_Count(sg)
+			for j = 1, count do
+				local squad = SGroup_GetSquadAt(sg, j)
+				if squad
+					and (type(Squad_IsAlive) ~= "function" or Squad_IsAlive(squad))
+				then
+					local ok, sqPos = pcall(Squad_GetPosition, squad)
+					if ok and sqPos and World_DistancePointToPoint(position, sqPos) <= BRIDGE_DETECTION_RADIUS then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- ----------------------------------------------------------------
+-- Spawning
+-- ----------------------------------------------------------------
+
+-- Try several Cardinal type strings for a regular (non-champion) unit,
+-- then fall back to the rogue champion BP. Returns an SBP or nil.
+local function regularOrChampionSBP(typeStrList, fallbackChampionName, enemyPlayer)
+	for _, t in ipairs(typeStrList) do
+		local sbp = safeConvertSBP(t, enemyPlayer)
+		if sbp then return sbp end
+	end
+	return BP_GetSquadBlueprint(fallbackChampionName)
+end
+
+local function spawnAmbushAtMarker(markerName, enemyPlayer, sg)
+	local spec = BRIDGE_SPAWN_SPEC[markerName]
+	if not spec then return 0 end
+
+	local m = Marker_FromName(markerName, "")
+	if not m then
+		teamBoon_dbgCue("bridge: marker " .. markerName .. " MISSING", 255, 100, 100)
+		return 0
+	end
+	local pos = Marker_GetPosition(m)
+
+	local comp = compositionFor(spec, World_GetGameTime())
+	local total = 0
+
+	local function tryDeploy(sbp, count, label)
+		if count <= 0 or not sbp then return end
+		local ok, err = pcall(UnitEntry_DeploySquads, enemyPlayer, sg,
+			{ { sbp = sbp, numSquads = count } }, pos)
+		if ok then
+			total = total + count
+		else
+			teamBoon_dbgCue("bridge deploy fail " .. label .. ": " .. tostring(err),
+				255, 100, 100)
+		end
+	end
+
+	-- Spearmen: regular variant via Cardinal, champion via rogue BP.
+	if comp.spear_reg > 0 then
+		local sbp = regularOrChampionSBP(
+			{ "spearman", "scar_spearman" },
+			BRIDGE_BP_SPEAR_CHAMP, enemyPlayer)
+		tryDeploy(sbp, comp.spear_reg, "spear_reg")
+	end
+	if comp.spear_champ > 0 then
+		tryDeploy(BP_GetSquadBlueprint(BRIDGE_BP_SPEAR_CHAMP),
+			comp.spear_champ, "spear_champ")
+	end
+
+	-- Horsemen: regular via Cardinal, champion via rogue BP.
+	if comp.horse_reg > 0 then
+		local sbp = regularOrChampionSBP(
+			{ "horseman", "scar_horseman" },
+			BRIDGE_BP_HORSEMAN_CHAMP, enemyPlayer)
+		tryDeploy(sbp, comp.horse_reg, "horse_reg")
+	end
+	if comp.horse_champ > 0 then
+		tryDeploy(BP_GetSquadBlueprint(BRIDGE_BP_HORSEMAN_CHAMP),
+			comp.horse_champ, "horse_champ")
+	end
+
+	-- Ram via Cardinal lookup (no rogue-champion ram exists).
+	if comp.ram > 0 then
+		for _, typeStr in ipairs({ "ram", "scar_ram", "battering_ram", "scar_battering_ram" }) do
+			local sbp = safeConvertSBP(typeStr, enemyPlayer)
+			if sbp then
+				tryDeploy(sbp, comp.ram, "ram")
+				break
+			end
+		end
+	end
+
+	teamBoon_dbgCue("bridge spawn " .. markerName .. " (" .. spec .. "): " .. total .. " units")
+	return total
+end
+
+-- ----------------------------------------------------------------
+-- Enemy buff: +10% HP (persistent, all current + future military)
+--             +10% damage (current military squads only -- damage isn't
+--                          a persistent Modifier_Create attribute)
+-- ----------------------------------------------------------------
+
+local function applyEnemyBuffStep(enemyPlayer)
+	bridgeEvents_crossedCount = bridgeEvents_crossedCount + 1
+
+	-- HP modifier on every military EBP of the enemy's race.
+	local race = Player_GetRace(enemyPlayer)
+	for i = 0, World_GetPossibleEntitiesCount(race) - 1 do
+		local ebp = World_GetPossibleEntitiesBlueprint(race, i)
+		if Entity_IsEBPOfType(ebp, "military") and not Entity_IsEBPOfType(ebp, "building") then
+			pcall(function()
+				Modifier_ApplyToPlayer(
+					Modifier_Create(MAT_EntityType, "health_maximum_modifier",
+						MUT_Multiplication, false, BRIDGE_BUFF_HP, ebp),
+					enemyPlayer, 0)
+			end)
+		end
+	end
+
+	-- Damage on existing military squads. New spawns won't have this;
+	-- accepting that for simplicity (they have the HP buff which is
+	-- more impactful for a sustained pressure curve).
+	local sg = Player_GetSquadsFromType(enemyPlayer, "military")
+	if SGroup_Count(sg) > 0 then
+		pcall(Modify_WeaponDamage, sg, "hardpoint_01", BRIDGE_BUFF_DAMAGE)
+	end
+end
+
+-- ----------------------------------------------------------------
+-- Popup
+-- ----------------------------------------------------------------
+
+local function showAmbushPopup(spawnedCount)
+	-- Rams appear at 30+ min; mention them if game time is past that.
+	local rams = (World_GetGameTime() >= 30 * 60) and " + battering rams" or ""
+	local body = string.format(
+		"~%d enemy units (spearman raids from two flanks, cavalry from the other two%s) spawned at your side objectives and are marching on your Wonder. Enemy military gain +10%% HP and +10%% damage.",
+		spawnedCount, rams)
+
+	pcall(UI_CreateEventCueClickable, -1, 20, 0, 30,
+		"Your advance does not go unnoticed!",
+		body,
+		"high_priority",
+		"icons\\event_queue_high_priority_large",
+		sound_attack or "", 255, 80, 80, 255,
+		ECV_Queue | ECV_Title, nothing)
+end
+
+-- ----------------------------------------------------------------
+-- Trigger
+-- ----------------------------------------------------------------
+
+local function triggerBridgeAmbush(bridgeName)
+	bridgeEvents_triggered[bridgeName] = true
+
+	local enemyPlayer = findEnemyPlayer()
+	if not enemyPlayer then return end
+
+	-- Unique SGroup per bridge so each wave's command is independent.
+	-- Otherwise issuing a new attack-move would re-route earlier waves.
+	local sg = SGroup_CreateIfNotFound("bridgeEvents_ambush_" .. bridgeName)
+	SGroup_Clear(sg)
+
+	local total = 0
+	for _, soName in ipairs(BRIDGE_SPAWN_MARKERS) do
+		total = total + spawnAmbushAtMarker(soName, enemyPlayer, sg)
+	end
+
+	-- March the wave on the wonder, matching Crucible's other AI raids.
+	if total > 0 then
+		commandWaveToAttackWonder(sg)
+	end
+
+	applyEnemyBuffStep(enemyPlayer)
+	showAmbushPopup(total)
+end
+
+-- ----------------------------------------------------------------
+-- Tick + registration
+-- ----------------------------------------------------------------
+
+function bridgeEvents_tick()
+	pcall(function()
+		for _, name in ipairs(BRIDGE_MARKERS) do
+			if not bridgeEvents_triggered[name] then
+				local m = Marker_FromName(name, "")
+				if m then
+					local pos = Marker_GetPosition(m)
+					if isAnyDefenderNear(pos) then
+						triggerBridgeAmbush(name)
+						-- Only one trigger per tick. If multiple bridges
+						-- are inside the 30-tile detection range of the
+						-- same unit, they'll fire on subsequent ticks
+						-- (every 2s) instead of all at once.
+						return
+					end
+				end
+			end
+		end
+	end)
+end
+
+local _bridgeEventsRuleRegistered = false
+function ensureBridgeEventsRegistered()
+	if _bridgeEventsRuleRegistered then return end
+	if type(Rule_AddInterval) ~= "function" then return end
+	Rule_AddInterval(bridgeEvents_tick, BRIDGE_CHECK_INTERVAL)
+	_bridgeEventsRuleRegistered = true
+end

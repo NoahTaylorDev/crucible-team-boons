@@ -1,0 +1,22 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# AOE4 Content Editor build artifacts
+# (not in this repo by default, but in case someone clones into a map project)
+archives/
+cache/
+*.sga
+*.scenario
+*.scenario.user
+*.info
+*.prefabdata
+*.override
+*_mm_generated.tga
+*.exclude
+*.layer

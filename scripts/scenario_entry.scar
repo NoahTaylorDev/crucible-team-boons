@@ -1,0 +1,55 @@
+-- =============================================================================
+-- Scenario entry script -- TEMPLATE
+-- =============================================================================
+-- Rename this file to match your scenario's base name. AOE4 auto-attaches a
+-- .scar file from the scenario folder whose name matches the .scenario file.
+--
+-- Examples:
+--   MyMap.scenario           -> MyMap.scar
+--   The Long Road.scenario   -> The Long Road.scar
+--   Cú Chulainn.scenario     -> Cú Chulainn.scar
+--
+-- This script must live in the SAME folder as the .scenario file, alongside
+-- teamBoons.scar, teamBoonVote.scar, and bridgeEvents.scar.
+--
+-- Runs alongside the Coop Crucible win-condition mod and stages three
+-- subsystems at game start:
+--   10s -> team-wide boon vote (XAML panel; see teamBoonVote.scar)
+--   12s -> debug heartbeat (no-op if DEBUG_MODE = false in teamBoons.scar)
+--   14s -> bridge crossing scanner (only acts if bridgeN markers exist)
+-- =============================================================================
+
+import("teamBoons.scar")
+import("teamBoonVote.scar")
+import("bridgeEvents.scar")
+
+function tryStartTeamBoonVote()
+	-- 10s delay is enough for Crucible's Mod_Start (cardinal.scar load,
+	-- setTeams, etc.) to complete. Defenders are identified inside
+	-- teamBoonVote.scar via World_GetPlayerCount + Player_IsHuman.
+	startTeamBoonVote(function(winnerBoon)
+		-- No-op completion callback; the announcement cue inside
+		-- closeTeamVote already tells the player which boon won.
+		-- Add custom logic here if you want post-boon side effects.
+	end)
+end
+
+function tryStartHeartbeat()
+	-- Gated by DEBUG_MODE inside teamBoon_heartbeat itself.
+	-- Always register; it's a no-op when debug is off.
+	ensureHeartbeatRegistered()
+end
+
+function tryStartBridgeEvents()
+	-- Only acts if the scenario has bridge1/bridge2/bridge3 markers
+	-- placed. Otherwise the scanner runs but finds nothing to trigger.
+	ensureBridgeEventsRegistered()
+end
+
+function OnInit()
+	Rule_AddOneShot(tryStartTeamBoonVote, 10)
+	Rule_AddOneShot(tryStartHeartbeat, 12)
+	Rule_AddOneShot(tryStartBridgeEvents, 14)
+end
+
+Scar_AddInit(OnInit)

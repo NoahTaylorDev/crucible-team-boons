@@ -1,0 +1,344 @@
+--______________________________________ Team Boon Vote ___________________________________
+--
+-- Pre-game team-wide vote that picks ONE entry from teamBoons (see
+-- teamBoons.scar) and applies it to every defender.
+--
+-- UX: each defender sees three clickable event cues at game start, one per
+-- candidate boon. Clicking casts (or re-casts) their vote. After
+-- VOTE_DURATION seconds OR once every defender has voted, the winning boon
+-- is applied team-wide and the regular per-player Crucible boon picks
+-- resume on their normal schedule.
+--
+-- This file is event-driven via Crucible's Network_CallEvent /
+-- Network_RegisterEvent pattern, which is multiplayer-safe.
+
+VOTE_DURATION       = 30   -- seconds
+TEAM_VOTE_CANDIDATES = 3   -- always 3 options on the ballot
+
+teamVoteTally   = nil   -- { [boonIndex] = voteCount }
+teamVoteOptions = nil   -- list of 3 boon indices (into teamBoons)
+teamVoters      = nil   -- { [playerID] = chosenOptionSlot (1..3) }
+teamVoteActive  = false
+teamVoteStarted = 0     -- World_GetGameTime() when vote opened
+
+-- ----------------------------------------------------------------
+-- Helpers
+-- ----------------------------------------------------------------
+
+local function pickCandidateIndices()
+	-- Distinct random sample of TEAM_VOTE_CANDIDATES from #teamBoons.
+	local pool = {}
+	for i = 1, #teamBoons do pool[i] = i end
+	local out = {}
+	for _ = 1, math.min(TEAM_VOTE_CANDIDATES, #pool) do
+		local k = World_GetRand(1, #pool)
+		table.insert(out, pool[k])
+		table.remove(pool, k)
+	end
+	return out
+end
+
+-- Return player handles for every defender. Crucible's team1 isn't visible
+-- in scenario-script scope, so iterate World_GetPlayerCount and filter on
+-- Player_IsHuman (in Crucible the attacker is always AI, defenders always
+-- human). Player handles are userdata, not ints -- pass them directly to
+-- Player_AddResource / Modifier_ApplyToPlayer; both accept handles.
+local function defenderIDs()
+	local out = {}
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then
+			table.insert(out, p)
+		end
+	end
+	return out
+end
+
+-- ============================================================================
+-- XAML selection panel
+-- ============================================================================
+-- Modeled on Crucible's createMenu() in buttons.scar: a centered Border with
+-- three SecondaryCard buttons. Each button binds to [selectionCommand] with a
+-- CommandParameter of "1", "2", or "3". The single command routes to a named
+-- top-level Lua function (anonymous closures are rejected as callbacks).
+
+teamSelectionData = {
+	visible          = false,
+	selectionCommand = nil,   -- assigned in createTeamSelectionUI
+	candidate1 = { icon = "", head = "", text = "", visible = true },
+	candidate2 = { icon = "", head = "", text = "", visible = true },
+	candidate3 = { icon = "", head = "", text = "", visible = true },
+}
+
+-- Named top-level command handler. Receives the CommandParameter ("1"/"2"/"3")
+-- and routes it through the network event so all clients deterministically
+-- agree on the tally.
+function teamSelectionFunction(parameter)
+	Network_CallEvent("teamVoteEvent", parameter)
+end
+
+local teamSelectionXaml = [[<Grid x:Name="TeamBoonSelectionUI"
+	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	xmlns:esUtility="clr-namespace:WPFGUI.Shared.Utility;assembly=EngineUI"
+	Visibility="{Binding [visible], Converter={StaticResource BoolToVis}}">
+
+	<Grid.Resources>
+		<ResourceDictionary.MergedDictionaries>
+			<ResourceDictionary Source="pack://application:,,,ui/Resources/HUDResources.xaml" />
+		</ResourceDictionary.MergedDictionaries>
+	</Grid.Resources>
+
+	<Border x:Name="TeamBoonWrapper">
+		<Border.Background>
+			<LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+				<GradientStop Offset="0" Color="#CD212A39" />
+				<GradientStop Offset="0.5" Color="#00212A39" />
+				<GradientStop Offset="1" Color="#CD212A39" />
+			</LinearGradientBrush>
+		</Border.Background>
+		<StackPanel Orientation="Vertical" HorizontalAlignment="Center" VerticalAlignment="Center">
+			<TextBlock Style="{StaticResource TitleTextBlockStyle}"
+				HorizontalAlignment="Center" Margin="0,10,0,40"
+				Text="CHOOSE A TEAM BOON" />
+
+			<StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+
+				<Button Width="430" Height="275" Style="{StaticResource SecondaryCard}"
+					Command="{Binding [selectionCommand]}" CommandParameter="1">
+					<Grid>
+						<Rectangle Style="{StaticResource CanvasBackgroundRectangle}" />
+						<StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+							<Image Source="{Binding [candidate1][icon]}" Width="64" Height="64" Margin="0,0,0,10"/>
+							<TextBlock Text="{Binding [candidate1][head]}" Style="{StaticResource TitleTextBlockStyle}" HorizontalAlignment="Center"/>
+							<TextBlock Text="{Binding [candidate1][text]}" Style="{StaticResource BodyTextBlockStyle}"
+								TextWrapping="Wrap" TextAlignment="Center" MaxWidth="350" Margin="10,10,10,0"/>
+						</StackPanel>
+					</Grid>
+				</Button>
+
+				<Button Width="430" Height="275" Style="{StaticResource SecondaryCard}" Margin="20,0,0,0"
+					Command="{Binding [selectionCommand]}" CommandParameter="2">
+					<Grid>
+						<Rectangle Style="{StaticResource CanvasBackgroundRectangle}" />
+						<StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+							<Image Source="{Binding [candidate2][icon]}" Width="64" Height="64" Margin="0,0,0,10"/>
+							<TextBlock Text="{Binding [candidate2][head]}" Style="{StaticResource TitleTextBlockStyle}" HorizontalAlignment="Center"/>
+							<TextBlock Text="{Binding [candidate2][text]}" Style="{StaticResource BodyTextBlockStyle}"
+								TextWrapping="Wrap" TextAlignment="Center" MaxWidth="350" Margin="10,10,10,0"/>
+						</StackPanel>
+					</Grid>
+				</Button>
+
+				<Button Width="430" Height="275" Style="{StaticResource SecondaryCard}" Margin="20,0,0,0"
+					Command="{Binding [selectionCommand]}" CommandParameter="3">
+					<Grid>
+						<Rectangle Style="{StaticResource CanvasBackgroundRectangle}" />
+						<StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+							<Image Source="{Binding [candidate3][icon]}" Width="64" Height="64" Margin="0,0,0,10"/>
+							<TextBlock Text="{Binding [candidate3][head]}" Style="{StaticResource TitleTextBlockStyle}" HorizontalAlignment="Center"/>
+							<TextBlock Text="{Binding [candidate3][text]}" Style="{StaticResource BodyTextBlockStyle}"
+								TextWrapping="Wrap" TextAlignment="Center" MaxWidth="350" Margin="10,10,10,0"/>
+						</StackPanel>
+					</Grid>
+				</Button>
+
+			</StackPanel>
+		</StackPanel>
+	</Border>
+</Grid>]]
+
+local _teamUICreated = false
+local function createTeamSelectionUI()
+	if _teamUICreated then return end
+	local ok, err = pcall(function()
+		teamSelectionData.selectionCommand = UI_CreateCommand("teamSelectionFunction")
+		UI_AddChild("ScarDefault", "XamlPresenter", "teamSelectionButton", {
+			IsHitTestVisible = true,
+			Xaml             = teamSelectionXaml,
+			DataContext      = UI_CreateDataContext(teamSelectionData),
+		})
+	end)
+	if ok then
+		_teamUICreated = true
+	else
+		UI_CreateEventCueClickable(-1, 30, 0, 30,
+			"TeamBoon UI failed: " .. tostring(err),
+			Loc_Empty(), "high_priority",
+			"icons\\event_queue_high_priority_large", "",
+			255, 0, 0, 255, ECV_Queue | ECV_Title, nothing)
+	end
+end
+
+local function showVoteToAll()
+	createTeamSelectionUI()
+	-- Populate each card from the sampled boon options.
+	for slot, boonIdx in ipairs(teamVoteOptions) do
+		local boon = teamBoons[boonIdx]
+		teamSelectionData["candidate" .. slot] = {
+			icon    = boon.icon,
+			head    = "[" .. slot .. "] " .. boon.head,
+			text    = boon.desc,
+			visible = true,
+		}
+	end
+	teamSelectionData.visible = true
+	UI_SetDataContext("teamSelectionButton", teamSelectionData)
+end
+
+local function hideTeamSelectionUI()
+	if not _teamUICreated then return end
+	teamSelectionData.visible = false
+	UI_SetDataContext("teamSelectionButton", teamSelectionData)
+end
+
+local function broadcastTally()
+	local parts = {}
+	for slot, boonIdx in ipairs(teamVoteOptions) do
+		table.insert(parts, string.format("[%d %s: %d]",
+			slot, teamBoons[boonIdx].head, teamVoteTally[slot] or 0))
+	end
+	UI_CreateEventCueClickable(-1, 6, 0, 30,
+		"Team vote: " .. table.concat(parts, "  "),
+		Loc_Empty(),
+		"low_priority",
+		"icons\\event_queue_high_priority_large",
+		"", 255, 255, 255, 255,
+		ECV_Queue, nothing)
+end
+
+local function allDefendersVoted()
+	local need = #defenderIDs()
+	local have = 0
+	for _ in pairs(teamVoters) do have = have + 1 end
+	return have >= need
+end
+
+local function pickWinningSlot()
+	local best, bestSlots = -1, {}
+	for slot = 1, #teamVoteOptions do
+		local c = teamVoteTally[slot] or 0
+		if c > best then best, bestSlots = c, {slot}
+		elseif c == best then table.insert(bestSlots, slot) end
+	end
+	if best <= 0 then
+		-- Nobody voted -> random pick among all candidates.
+		return World_GetRand(1, #teamVoteOptions)
+	end
+	return bestSlots[World_GetRand(1, #bestSlots)]
+end
+
+-- ----------------------------------------------------------------
+-- Network event: record a vote
+-- ----------------------------------------------------------------
+
+function teamVoteEvent(playerID, data)
+	if not teamVoteActive then return end
+
+	local slot = tonumber(data)
+	if not slot or slot < 1 or slot > #teamVoteOptions then return end
+	-- Only defenders see the click cards, so any click that reaches us is
+	-- a legitimate vote. No further filtering needed.
+
+	local prev = teamVoters[playerID]
+	if prev == slot then return end
+
+	if prev then
+		teamVoteTally[prev] = (teamVoteTally[prev] or 1) - 1
+	end
+	teamVoters[playerID] = slot
+	teamVoteTally[slot]  = (teamVoteTally[slot] or 0) + 1
+
+	-- Close the panel locally for whoever just voted. Crucible's pattern:
+	-- mutate the data context only on the voter's client by gating the
+	-- mutation behind Game_GetLocalPlayer(). Other clients keep their panel
+	-- open until they vote or the timer expires.
+	if playerID == Game_GetLocalPlayer() then
+		hideTeamSelectionUI()
+	end
+
+	broadcastTally()
+	if allDefendersVoted() then closeTeamVote() end
+end
+
+-- NOTE: Network_RegisterEvent lives in cardinal.scar, which Crucible's
+-- main.scar imports AFTER the scenario script loads. Calling it at the
+-- top level of this file at import time crashes with a nil-call error.
+-- Defer registration into startTeamBoonVote (which runs ~10s after game
+-- start, well after Crucible has loaded cardinal.scar).
+
+local _networkRegistered = false
+local function ensureNetworkRegistered()
+	if _networkRegistered then return end
+	if type(Network_RegisterEvent) ~= "function" then
+		print("[CC] Network_RegisterEvent unavailable -- click sync may be off in MP")
+		return
+	end
+	local ok, err = pcall(Network_RegisterEvent, "teamVoteEvent")
+	if ok then
+		_networkRegistered = true
+		print("[CC] teamVoteEvent registered for network sync")
+	else
+		print("[CC] Network_RegisterEvent failed: " .. tostring(err))
+	end
+end
+
+-- ----------------------------------------------------------------
+-- Open / close lifecycle
+-- ----------------------------------------------------------------
+
+function startTeamBoonVote(onComplete)
+	ensureNetworkRegistered()
+	createTeamBoons()    -- defined in teamBoons.scar, sets teamBoons + grantTeamBoon
+
+	teamVoteOptions = pickCandidateIndices()
+	teamVoteTally   = {}
+	teamVoters      = {}
+	teamVoteStarted = World_GetGameTime()
+	teamVoteActive  = true
+	_teamVoteOnComplete = onComplete
+
+	UI_CreateEventCueClickable(-1, 10, 0, 30,
+		"TEAM BOON VOTE -- click your choice",
+		Loc_Empty(),
+		"high_priority",
+		"icons\\event_queue_high_priority_large",
+		sound_triumph, 255, 255, 255, 255,
+		ECV_Queue | ECV_Title, nothing)
+
+	showVoteToAll()
+	Rule_AddOneShot(closeTeamVote, VOTE_DURATION)
+end
+
+function closeTeamVote()
+	if not teamVoteActive then return end
+	teamVoteActive = false
+
+	hideTeamSelectionUI()
+
+	local winningSlot = pickWinningSlot()
+	local winningBoonIdx = teamVoteOptions[winningSlot]
+	local boon = teamBoons[winningBoonIdx]
+
+	UI_CreateEventCueClickable(-1, 12, 0, 30,
+		"TEAM BOON: " .. boon.head,
+		boon.desc,
+		"high_priority",
+		boon.icon,
+		sound_complete, 255, 255, 255, 255,
+		ECV_Queue | ECV_Title, nothing)
+
+	-- Keep the apply in pcall: if the modifier string for HP/speed/damage
+	-- boons turns out to be wrong, we want a visible error instead of a
+	-- silent no-op (and we don't want to crash the game either).
+	local ok, err = pcall(grantTeamBoon[winningBoonIdx], defenderIDs())
+	if not ok then
+		UI_CreateEventCueClickable(-1, 30, 0, 30,
+			"BOON APPLY ERROR: " .. tostring(err),
+			Loc_Empty(), "high_priority",
+			"icons\\event_queue_high_priority_large", "",
+			255, 0, 0, 255, ECV_Queue | ECV_Title, nothing)
+	end
+
+	if _teamVoteOnComplete then _teamVoteOnComplete(boon) end
+end

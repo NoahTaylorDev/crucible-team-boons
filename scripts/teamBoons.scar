@@ -1,0 +1,1069 @@
+--______________________________________ Team-Wide Boons ___________________________________
+--
+-- Team-wide game-changing boons applied to ALL defenders (returned by
+-- defenderIDs() in teamBoonVote.scar) once, at game start, chosen by a
+-- team vote.
+--
+-- DEBUG: set DEBUG_MODE = true to enable a minute-by-minute heartbeat
+-- event cue plus pcall error reporting. Useful for diagnosing late-game
+-- crashes when other mods (e.g. RPGAoe4 Heroes) are loaded alongside --
+-- the last heartbeat tells you roughly when the game died.
+
+DEBUG_MODE = true   -- flip to false for release builds
+
+function teamBoon_dbgCue(text, color_r, color_g, color_b)
+	if not DEBUG_MODE then return end
+	UI_CreateEventCueClickable(-1, 15, 0, 30,
+		"DBG " .. text,
+		Loc_Empty(), "low_priority",
+		"icons\\event_queue_high_priority_large", "",
+		color_r or 120, color_g or 200, color_b or 255, 255,
+		ECV_Queue, nothing)
+end
+
+function teamBoon_dbgError(text)
+	UI_CreateEventCueClickable(-1, 30, 0, 30,
+		"DBG ERROR " .. text,
+		Loc_Empty(), "high_priority",
+		"icons\\event_queue_high_priority_large", "",
+		255, 60, 60, 255,
+		ECV_Queue | ECV_Title, nothing)
+end
+--
+-- Schema (parallel to Crucible's per-player `boons` table):
+--   name : stable id used by the vote/removal logic
+--   head : display title (plain string; LocString upgrade is a polish pass)
+--   desc : one-line trade-off summary on the vote card
+--   icon : icon path; we reuse Crucible's existing icons
+--
+-- The companion table `grantTeamBoon[i]` is the apply function for the
+-- corresponding boon, invoked with the list of defender player handles.
+--
+-- Modifier strings below are the ones Crucible itself uses (verified by
+-- reading boons.scar -> grantMilHP / grantMilSpeed / grantVillSpeed).
+
+-- Local helper: mirrors Crucible's modifyUnitType in boonsystem.scar but
+-- takes a player handle (from World_GetPlayerAt) instead of a player table.
+-- Applies a persistent per-entity-type modifier that affects current AND
+-- future units of `typeString` for the given player.
+local function modifyUnitTypeForPlayer(pid, typeString, modifierString, multiplier)
+	local race = Player_GetRace(pid)
+	for i = 0, World_GetPossibleEntitiesCount(race) - 1 do
+		local ebp = World_GetPossibleEntitiesBlueprint(race, i)
+		if Entity_IsEBPOfType(ebp, typeString)
+			and not Entity_IsEBPOfType(ebp, "building")
+		then
+			Modifier_ApplyToPlayer(
+				Modifier_Create(MAT_EntityType, modifierString,
+					MUT_Multiplication, false, multiplier, ebp),
+				pid, 0)
+		end
+	end
+end
+
+-- EBP type checkers, mirroring Crucible's isMeleeInf / isRangedInf / isCav
+-- squad checks (functions.scar:145-159), but operating on blueprints.
+-- All three explicitly exclude villagers as a defensive guard -- some civs
+-- may tag villagers as "infantry" or similar, and we never want lockout
+-- boons to inflate villager cost.
+local function isMeleeInfEBP(ebp)
+	if Entity_IsEBPOfType(ebp, "villager") then return false end
+	return (Entity_IsEBPOfType(ebp, "melee") and Entity_IsEBPOfType(ebp, "infantry"))
+		or Entity_IsEBPOfType(ebp, "scar_spearman")
+		or Entity_IsEBPOfType(ebp, "scar_manatarms")
+end
+
+local function isRangedInfEBP(ebp)
+	if Entity_IsEBPOfType(ebp, "villager") then return false end
+	return (Entity_IsEBPOfType(ebp, "ranged") and Entity_IsEBPOfType(ebp, "infantry"))
+		or Entity_IsEBPOfType(ebp, "scar_archer")
+		or Entity_IsEBPOfType(ebp, "scar_crossbowman")
+		or Entity_IsEBPOfType(ebp, "scar_handcannon")
+end
+
+local function isCavEBP(ebp)
+	if Entity_IsEBPOfType(ebp, "villager") then return false end
+	return Entity_IsEBPOfType(ebp, "cavalry")
+end
+
+local function isSiegeEBP(ebp)
+	if Entity_IsEBPOfType(ebp, "villager") then return false end
+	return Entity_IsEBPOfType(ebp, "siege")
+end
+
+local function isVillagerEBP(ebp)
+	return Entity_IsEBPOfType(ebp, "villager")
+end
+
+-- Catches military of any of the three categories. Used by Paper Cannons
+-- (and any future "all military" boon) to short-circuit category checks.
+local function isMilitaryEBP(ebp)
+	if Entity_IsEBPOfType(ebp, "villager") then return false end
+	if Entity_IsEBPOfType(ebp, "building") then return false end
+	return Entity_IsEBPOfType(ebp, "military")
+end
+
+local function isAnyMilitarySquad(squad)
+	return isMeleeInf(squad) or isRangedInf(squad) or isCav(squad)
+end
+
+-- Any non-wonder building. Used by Glass Houses to nuke building HP
+-- without touching the wonder (which would be a loss condition).
+local function isBuildingNonWonderEBP(ebp)
+	if not Entity_IsEBPOfType(ebp, "building") then return false end
+	if Entity_IsEBPOfType(ebp, "wonder") then return false end
+	if Entity_IsEBPOfType(ebp, "wonder_imperial_age") then return false end
+	return true
+end
+
+-- Like applyModifierToEBPs but does NOT skip buildings. Use only when
+-- you specifically want to modify building blueprints (e.g., Glass Houses).
+local function applyModifierToEBPsRaw(pid, predicate, modifierString, multiplier)
+	local race = Player_GetRace(pid)
+	for i = 0, World_GetPossibleEntitiesCount(race) - 1 do
+		local ebp = World_GetPossibleEntitiesBlueprint(race, i)
+		if predicate(ebp) then
+			Modifier_ApplyToPlayer(
+				Modifier_Create(MAT_EntityType, modifierString,
+					MUT_Multiplication, false, multiplier, ebp),
+				pid, 0)
+		end
+	end
+end
+
+-- Apply a modifier to every EBP for which `predicate(ebp)` returns true,
+-- excluding buildings. Used for HP/speed/cost buffs on specific unit
+-- categories (melee infantry, ranged infantry, cavalry).
+local function applyModifierToEBPs(pid, predicate, modifierString, multiplier)
+	local race = Player_GetRace(pid)
+	for i = 0, World_GetPossibleEntitiesCount(race) - 1 do
+		local ebp = World_GetPossibleEntitiesBlueprint(race, i)
+		if predicate(ebp) and not Entity_IsEBPOfType(ebp, "building") then
+			Modifier_ApplyToPlayer(
+				Modifier_Create(MAT_EntityType, modifierString,
+					MUT_Multiplication, false, multiplier, ebp),
+				pid, 0)
+		end
+	end
+end
+
+-- Inflate the cost of every EBP matching `predicate` by `factor` across all
+-- four resources. Soft lockout: units stay technically buildable but cost
+-- 10x-11x as much, so it's never worth doing.
+-- We don't use Player_SetSquadProductionAvailability for a hard lockout
+-- because that API needs squad BPs (not entity BPs we get from
+-- World_GetPossibleEntitiesBlueprint), and enumerating SBPs would mean
+-- hardcoding per-civ unit name tables.
+local function inflateCostForEBPs(pid, predicate, factor)
+	applyModifierToEBPs(pid, predicate, "resource_entity_cost_food",  factor)
+	applyModifierToEBPs(pid, predicate, "resource_entity_cost_wood",  factor)
+	applyModifierToEBPs(pid, predicate, "resource_entity_cost_gold",  factor)
+	applyModifierToEBPs(pid, predicate, "resource_entity_cost_stone", factor)
+end
+
+-- ----------------------------------------------------------------
+-- GE_BuildItemComplete hook
+-- ----------------------------------------------------------------
+-- Damage and range modifiers in this engine aren't a Modifier_Create
+-- property -- they have to be applied per-squad via Modify_WeaponDamage /
+-- Modify_WeaponRange. To make them affect units built AFTER the boon vote
+-- closes, we register a global handler that fires whenever a unit finishes
+-- training and applies whatever buffs that player has flagged.
+--
+-- Key: player handle from World_GetPlayerAt (same value the GE handler
+-- receives in context.player).
+
+teamBoon_unitMods = teamBoon_unitMods or {}  -- { [pidHandle] = { meleeDamage=N, archerRange=N, cavDamage=N } }
+
+local function setUnitMods(pid, mods)
+	teamBoon_unitMods[pid] = teamBoon_unitMods[pid] or {}
+	for k, v in pairs(mods) do
+		teamBoon_unitMods[pid][k] = v
+	end
+end
+
+-- Reusable SGroup so we don't allocate one per build event.
+local function getBoonBuildSG()
+	return SGroup_CreateIfNotFound("teamBoonBuildItemSG")
+end
+
+function teamBoon_onBuildItemComplete(context)
+	if not context or not context.player then return end
+
+	local mods = teamBoon_unitMods[context.player]
+	if not mods then
+		for storedPid, m in pairs(teamBoon_unitMods) do
+			if storedPid == context.player then
+				mods = m
+				break
+			end
+		end
+	end
+	if not mods then return end
+
+	local squad = context.spawnedSquad
+	if not squad then return end
+	if type(Squad_IsAlive) == "function" and not Squad_IsAlive(squad) then return end
+
+	local ok, err = pcall(function()
+		local sg = getBoonBuildSG()
+		SGroup_Clear(sg)
+		SGroup_Add(sg, squad)
+
+		if mods.meleeDamage and isMeleeInf(squad) then
+			Modify_WeaponDamage(sg, "hardpoint_01", mods.meleeDamage)
+		end
+		if mods.archerRange and isRangedInf(squad) then
+			Modify_WeaponRange(sg, "hardpoint_01", mods.archerRange)
+		end
+		if mods.rangedDamage and isRangedInf(squad) then
+			Modify_WeaponDamage(sg, "hardpoint_01", mods.rangedDamage)
+		end
+		if mods.cavDamage and isCav(squad) then
+			Modify_WeaponDamage(sg, "hardpoint_01", mods.cavDamage)
+		end
+		-- All-military damage (Paper Cannons): catches anything our three
+		-- category predicates recognise.
+		if mods.allMilDamage and isAnyMilitarySquad(squad) then
+			Modify_WeaponDamage(sg, "hardpoint_01", mods.allMilDamage)
+		end
+		-- Villager damage (Wartime Conscription): villagers can attack in
+		-- AOE4 but with basic damage; this buffs newly-trained villagers.
+		if mods.villagerDamage and Squad_IsOfType(squad, "villager") then
+			Modify_WeaponDamage(sg, "hardpoint_01", mods.villagerDamage)
+		end
+	end)
+	if not ok then
+		teamBoon_buildHookErrorCount = (teamBoon_buildHookErrorCount or 0) + 1
+		if teamBoon_buildHookErrorCount <= 3 then
+			teamBoon_dbgError("build hook: " .. tostring(err))
+		end
+	end
+end
+
+teamBoon_buildHookErrorCount = 0
+
+local _teamBoonBuildHookRegistered = false
+local function ensureBuildHookRegistered()
+	if _teamBoonBuildHookRegistered then return end
+	if type(Rule_AddGlobalEvent) ~= "function" then return end
+	local ok = pcall(Rule_AddGlobalEvent, teamBoon_onBuildItemComplete, GE_BuildItemComplete)
+	if ok then _teamBoonBuildHookRegistered = true end
+end
+
+-- ----------------------------------------------------------------
+-- Mighty Keeps: GE_ConstructionComplete hook
+-- ----------------------------------------------------------------
+-- Defender keeps in Coop Crucible are NOT spawned at game start (those are
+-- the enemy's keeps). They're built by players during the match. So the
+-- buff is applied via a GE_ConstructionComplete handler that fires every
+-- time a defender finishes a keep.
+
+teamBoon_keepBuffs = teamBoon_keepBuffs or {}  -- [pid] = true when active
+
+function teamBoon_onConstructionComplete(context)
+	if not context or not context.player or not context.entity then return end
+	if not Entity_IsOfType(context.entity, "scar_keep") then return end
+
+	local has = teamBoon_keepBuffs[context.player]
+	if not has then
+		for storedPid in pairs(teamBoon_keepBuffs) do
+			if storedPid == context.player then has = true break end
+		end
+	end
+	if not has then return end
+
+	local ok, err = pcall(function()
+		local eg = EGroup_CreateIfNotFound("teamBoon_keepBuildEG")
+		EGroup_Clear(eg)
+		EGroup_Add(eg, context.entity)
+		Modify_WeaponRange(eg, "hardpoint_01", 1.50)
+		Modify_EntityMaxHealth(eg, 0.75, MUT_Multiplication)
+	end)
+	if not ok then
+		teamBoon_dbgError("construct hook: " .. tostring(err))
+	end
+end
+
+local _teamBoonConstructionHookRegistered = false
+local function ensureConstructionHookRegistered()
+	if _teamBoonConstructionHookRegistered then return end
+	if type(Rule_AddGlobalEvent) ~= "function" then return end
+	local ok = pcall(Rule_AddGlobalEvent, teamBoon_onConstructionComplete, GE_ConstructionComplete)
+	if ok then _teamBoonConstructionHookRegistered = true end
+end
+
+-- ----------------------------------------------------------------
+-- Sacred Site heal aura
+-- ----------------------------------------------------------------
+-- Every SACRED_SITE_INTERVAL seconds, heals defender squads within
+-- SACRED_SITE_RADIUS tiles of any defender Town Center. Squads outside
+-- the aura aren't healed -- positioning your forces near a TC is what
+-- makes the boon valuable.
+--
+-- Heal step adds SACRED_SITE_HEAL_STEP (10% per tick) capped at 100%,
+-- not a full heal -- it's a sustained regen, not an emergency button.
+
+SACRED_SITE_INTERVAL  = 3     -- seconds between heal pulses
+SACRED_SITE_RADIUS    = 30    -- tiles
+SACRED_SITE_HEAL_STEP = 0.10  -- +10% HP per tick if damaged
+
+teamBoon_sacredSiteDefenders   = nil
+teamBoon_sacredSiteCurrentTCPos = nil  -- set per-TC before SGroup_ForEach
+
+-- Per-squad heal callback. AOE4 SCAR rejects anonymous closures as
+-- ForEach callbacks, so we read the current TC position from a global.
+-- Wrapped in pcall + IsAlive guards so a single bad squad doesn't crash
+-- the whole simulation (which has bit us in late-game tests).
+function teamBoon_sacredSiteHealSquad(groupid, itemindex, squad)
+	if not teamBoon_sacredSiteCurrentTCPos then return end
+	if not squad then return end
+	if type(Squad_IsAlive) == "function" and not Squad_IsAlive(squad) then return end
+	local ok, err = pcall(function()
+		local sqPos = Squad_GetPosition(squad)
+		if World_DistancePointToPoint(teamBoon_sacredSiteCurrentTCPos, sqPos) > SACRED_SITE_RADIUS then
+			return
+		end
+		local cur = Squad_GetHealthPercentage(squad, true) or 1
+		if cur < 1 then
+			Squad_SetHealth(squad, math.min(1, cur + SACRED_SITE_HEAL_STEP))
+		end
+	end)
+	if not ok then
+		teamBoon_sacredSiteErrorCount = (teamBoon_sacredSiteErrorCount or 0) + 1
+		if teamBoon_sacredSiteErrorCount <= 3 then
+			teamBoon_dbgError("heal squad: " .. tostring(err))
+		end
+	end
+end
+
+teamBoon_sacredSiteErrorCount = 0
+
+function teamBoon_sacredSiteTick()
+	if not teamBoon_sacredSiteDefenders then return end
+	local ok, err = pcall(function()
+		for _, pid in pairs(teamBoon_sacredSiteDefenders) do
+			local tcs = Player_GetAllEntitiesFromType(pid, "town_center")
+			if EGroup_Count(tcs) > 0 then
+				local tcCount = EGroup_Count(tcs)
+				for i = 1, tcCount do
+					local tc = EGroup_GetEntityAt(tcs, i)
+					if tc then
+						teamBoon_sacredSiteCurrentTCPos = Entity_GetPosition(tc)
+						SGroup_ForEach(Player_GetSquads(pid), teamBoon_sacredSiteHealSquad)
+					end
+				end
+			end
+		end
+	end)
+	if not ok then
+		teamBoon_dbgError("sacred site tick: " .. tostring(err))
+	end
+end
+
+local _teamBoonSacredSiteRuleRegistered = false
+local function ensureSacredSiteRuleRegistered()
+	if _teamBoonSacredSiteRuleRegistered then return end
+	Rule_AddInterval(teamBoon_sacredSiteTick, SACRED_SITE_INTERVAL)
+	_teamBoonSacredSiteRuleRegistered = true
+end
+
+-- ----------------------------------------------------------------
+-- Per-squad "permanent buff once acquired" infrastructure
+-- ----------------------------------------------------------------
+-- For Hold The Line, Berserker Pact, and United Front we want a buff that
+-- triggers when a per-squad condition becomes true, applies once, then
+-- sticks forever. Lore is "veterans who've earned the bond/scar/blessing."
+-- Implementation: per-squad ID flag, per-tick scan of defender squads.
+-- All three boons share the same scaffolding; only the predicate differs.
+
+TICK_INTERVAL = 5  -- seconds between proximity / HP scans
+
+teamBoon_holdTheLineBuffed = teamBoon_holdTheLineBuffed or {}  -- [squadID] = true
+teamBoon_berserkBuffed     = teamBoon_berserkBuffed     or {}  -- [squadID] = true
+teamBoon_unitedFrontBuffed = teamBoon_unitedFrontBuffed or {}  -- [squadID] = true
+
+teamBoon_holdTheLineActive = false
+teamBoon_berserkActive     = false
+teamBoon_unitedFrontActive = false
+
+teamBoon_allDefenders = nil  -- cached list of defender player handles
+
+local function refreshDefenderCache()
+	teamBoon_allDefenders = {}
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then
+			table.insert(teamBoon_allDefenders, p)
+		end
+	end
+end
+
+-- Apply a one-shot damage / HP buff to a single squad and remember we did
+-- it so we don't re-apply on subsequent ticks.
+local function applyOnceBuff(squad, flagTable, damageMult, hpMult)
+	local sid = Squad_GetID(squad)
+	if not sid or flagTable[sid] then return end
+	flagTable[sid] = true
+	local sgg = SGroup_CreateIfNotFound("teamBoon_onceBuffSG")
+	SGroup_Clear(sgg)
+	SGroup_Add(sgg, squad)
+	if damageMult then
+		pcall(Modify_WeaponDamage, sgg, "hardpoint_01", damageMult)
+	end
+	if hpMult then
+		pcall(Modify_EntityMaxHealth, sgg, hpMult, MUT_Multiplication)
+	end
+end
+
+-- Squad's distance to the nearest defender TC or Keep, or 99999 if none.
+local function distanceToNearestTCorKeep(squad)
+	if not teamBoon_allDefenders then refreshDefenderCache() end
+	local sqPos = Squad_GetPosition(squad)
+	local best = 99999
+	for _, pid in pairs(teamBoon_allDefenders) do
+		for _, tStr in ipairs({ "town_center", "scar_keep" }) do
+			local eg = Player_GetAllEntitiesFromType(pid, tStr)
+			local n = EGroup_Count(eg)
+			for i = 1, n do
+				local e = EGroup_GetEntityAt(eg, i)
+				local d = World_DistancePointToPoint(sqPos, Entity_GetPosition(e))
+				if d < best then best = d end
+			end
+		end
+	end
+	return best
+end
+
+-- Does this squad have an ALLIED (different-player) defender squad within
+-- the given radius?
+local function hasAllyNearby(squad, ownerPid, radius)
+	if not teamBoon_allDefenders then refreshDefenderCache() end
+	local sqPos = Squad_GetPosition(squad)
+	for _, otherPid in pairs(teamBoon_allDefenders) do
+		if otherPid ~= ownerPid then
+			local othersg = Player_GetSquads(otherPid)
+			local n = SGroup_Count(othersg)
+			for i = 1, n do
+				local osquad = SGroup_GetSquadAt(othersg, i)
+				if osquad and (type(Squad_IsAlive) ~= "function" or Squad_IsAlive(osquad)) then
+					local d = World_DistancePointToPoint(sqPos, Squad_GetPosition(osquad))
+					if d <= radius then return true end
+				end
+			end
+		end
+	end
+	return false
+end
+
+function teamBoon_buffsTick()
+	local ok, err = pcall(function()
+		if not teamBoon_allDefenders then refreshDefenderCache() end
+		for _, pid in pairs(teamBoon_allDefenders) do
+			local sg = Player_GetSquads(pid)
+			local n = SGroup_Count(sg)
+			for i = 1, n do
+				local squad = SGroup_GetSquadAt(sg, i)
+				if squad
+					and (type(Squad_IsAlive) ~= "function" or Squad_IsAlive(squad))
+					and isAnyMilitarySquad(squad)
+				then
+					-- Hold The Line: within 20 tiles of any defender TC/keep
+					if teamBoon_holdTheLineActive then
+						if distanceToNearestTCorKeep(squad) <= 20 then
+							applyOnceBuff(squad, teamBoon_holdTheLineBuffed, 1.30, 1.60)
+						end
+					end
+					-- Berserker Pact: below 30% HP
+					if teamBoon_berserkActive then
+						local hp = Squad_GetHealthPercentage(squad, true) or 1
+						if hp < 0.30 then
+							applyOnceBuff(squad, teamBoon_berserkBuffed, 2.00, nil)
+						end
+					end
+					-- United Front: within 15 tiles of an allied squad
+					if teamBoon_unitedFrontActive then
+						if hasAllyNearby(squad, pid, 15) then
+							applyOnceBuff(squad, teamBoon_unitedFrontBuffed, 1.30, nil)
+						end
+					end
+				end
+			end
+		end
+	end)
+	if not ok then teamBoon_dbgError("buffsTick: " .. tostring(err)) end
+end
+
+local _teamBoonBuffsTickRegistered = false
+local function ensureBuffsTickRegistered()
+	if _teamBoonBuffsTickRegistered then return end
+	if type(Rule_AddInterval) ~= "function" then return end
+	Rule_AddInterval(teamBoon_buffsTick, TICK_INTERVAL)
+	_teamBoonBuffsTickRegistered = true
+end
+
+-- ----------------------------------------------------------------
+-- GE_EntityKilled hook (for Bounty Hunter)
+-- ----------------------------------------------------------------
+
+teamBoon_bountyHunterPlayers = teamBoon_bountyHunterPlayers or {}  -- [pid] = true
+
+function teamBoon_onEntityKilled(context)
+	if not context or not context.victim then return end
+	-- Only fire on enemy keeps
+	if not Entity_IsOfType(context.victim, "scar_keep") then return end
+	if context.victimOwner == nil then return end
+	-- Skip friendly fire (defender's own keep death)
+	if Player_IsHuman(context.victimOwner) then return end
+	-- Grant bounty to every defender who has the boon
+	for pid in pairs(teamBoon_bountyHunterPlayers) do
+		pcall(Player_AddResource, pid, RT_Food,  5000)
+		pcall(Player_AddResource, pid, RT_Wood,  5000)
+		pcall(Player_AddResource, pid, RT_Gold,  5000)
+		pcall(Player_AddResource, pid, RT_Stone, 5000)
+	end
+	UI_CreateEventCueClickable(-1, 12, 0, 30,
+		"Bounty claimed!",
+		"+5000 of each resource per defender (enemy keep destroyed).",
+		"high_priority",
+		"icons\\caster_mode\\table_panel\\destroyed_value",
+		sound_complete or "", 255, 220, 80, 255,
+		ECV_Queue | ECV_Title, nothing)
+end
+
+local _teamBoonBountyHookRegistered = false
+local function ensureBountyHookRegistered()
+	if _teamBoonBountyHookRegistered then return end
+	if type(Rule_AddGlobalEvent) ~= "function" then return end
+	local ok = pcall(Rule_AddGlobalEvent, teamBoon_onEntityKilled, GE_EntityKilled)
+	if ok then _teamBoonBountyHookRegistered = true end
+end
+
+-- ----------------------------------------------------------------
+-- Monk heal buff (United Front)
+-- ----------------------------------------------------------------
+-- Approach 1: Modifier_Create on monk EBPs with ability-related modifier
+-- strings. These are UNVERIFIED -- if neither resolves, monks don't get
+-- the buff and we log a debug cue. Per-pid because it modifies the
+-- player's monk units.
+local function applyMonkHealBuff(pid)
+	local race = Player_GetRace(pid)
+	local monksFound = 0
+	for i = 0, World_GetPossibleEntitiesCount(race) - 1 do
+		local ebp = World_GetPossibleEntitiesBlueprint(race, i)
+		if Entity_IsEBPOfType(ebp, "monk") then
+			monksFound = monksFound + 1
+			for _, modStr in ipairs({
+				"ability_recharge_time_modifier",
+				"modifier_ability_recharge_time",
+				"ability_cooldown_modifier",
+			}) do
+				pcall(function()
+					Modifier_ApplyToPlayer(
+						Modifier_Create(MAT_EntityType, modStr,
+							MUT_Multiplication, false, 0.33, ebp),
+						pid, 0)
+				end)
+			end
+		end
+	end
+	teamBoon_dbgCue("United Front: " .. monksFound .. " monk EBPs found for race "
+		.. tostring(race))
+end
+
+function createTeamBoons()
+
+	teamBoons = {
+		{
+			name = "IronSkin",
+			head = "Iron Skin",
+			desc = "Military units gain +30% HP but move 20% slower",
+			icon = "icons\\races\\crucible_mode\\boons\\bedrock_foundations",
+		},
+		{
+			name = "BerserkerFrenzy",
+			head = "Berserker Frenzy",
+			desc = "Military units move 50% faster but lose 30% HP",
+			icon = "icons\\races\\crucible_mode\\boons\\blessed_infantry",
+		},
+		{
+			name = "QuickMarch",
+			head = "Quick March",
+			desc = "All units (military + villagers) move 25% faster",
+			icon = "icons\\races\\common\\abilities\\speed",
+		},
+		{
+			name = "WarChest",
+			head = "War Chest",
+			desc = "Team starts with +1500 of every resource",
+			icon = "icons\\races\\crucible_mode\\boons\\cache_of_food",
+		},
+		{
+			name = "MightyKeeps",
+			head = "Mighty Keeps",
+			desc = "Keeps gain +50% weapon range but lose 25% HP",
+			icon = "icons\\races\\common\\buildings\\keep",
+		},
+		{
+			name = "BountifulStrain",
+			head = "Bountiful Strain",
+			desc = "Villagers gather 30% faster but have 90% less HP",
+			icon = "icons\\races\\common\\abilities\\market_buy_food",
+		},
+		{
+			name = "MightyCavalry",
+			head = "Mighty Cavalry",
+			desc = "Cavalry +30% HP and +20% speed, but cost 40% more",
+			icon = "icons\\races\\common\\units\\knight",
+		},
+		{
+			name = "ShieldWall",
+			head = "Shield Wall",
+			desc = "Spearmen +60% HP but move 25% slower",
+			icon = "icons\\races\\common\\units\\spearman",
+		},
+		{
+			name = "FrontierWorkers",
+			head = "Frontier Workers",
+			desc = "Villagers +100% move speed but gather 10% slower",
+			icon = "icons\\races\\common\\units\\villager",
+		},
+		{
+			name = "GiantNestOfBees",
+			head = "Giant Nest of Bees",
+			desc = "Each defender receives a Giant Nest of Bees siege weapon",
+			icon = "icons\\races\\crucible_mode\\boons\\mercenary_spearman",
+		},
+		{
+			name = "FootSoldiersOath",
+			head = "Foot Soldier's Oath",
+			desc = "Melee infantry +150% HP and +50% damage; ranged, cavalry, and siege cost +999%",
+			icon = "icons\\races\\common\\units\\manatarms",
+		},
+		{
+			name = "ArchersPact",
+			head = "Archer's Pact",
+			desc = "Ranged infantry +100% HP, +100% range, +25% damage; melee, cavalry, and siege cost +999%",
+			icon = "icons\\races\\common\\units\\archer",
+		},
+		{
+			name = "CavaliersPath",
+			head = "Cavalier's Path",
+			desc = "Cavalry +80% HP, +30% speed, +25% damage; melee and ranged cost +999%",
+			icon = "icons\\races\\common\\units\\knight",
+		},
+		{
+			name = "SacredSite",
+			head = "Sacred Site",
+			desc = "Town Centers emit a heal aura for nearby units; all TCs have 30% less HP",
+			icon = "icons\\races\\crucible_mode\\boons\\blessed_nourishment",
+		},
+		{
+			name = "BlitzDoctrine",
+			head = "Blitz Doctrine",
+			desc = "Military trains 3x faster but costs +50% more",
+			icon = "icons\\races\\crucible_mode\\boons\\mobilization",
+		},
+		{
+			name = "HoldTheLine",
+			head = "Hold The Line",
+			desc = "Military units that fight near your TC or Keep gain +60% HP and +30% damage permanently",
+			icon = "icons\\races\\common\\buildings\\keep",
+		},
+		{
+			name = "BountyHunter",
+			head = "Bounty Hunter",
+			desc = "+5000 of each resource per enemy keep destroyed, but villagers gather 15% slower",
+			icon = "icons\\caster_mode\\table_panel\\destroyed_value",
+		},
+		{
+			name = "BerserkerPact",
+			head = "Berserker Pact",
+			desc = "Military units that drop below 30% HP gain +100% damage permanently",
+			icon = "icons\\races\\crucible_mode\\boons\\blessed_infantry",
+		},
+		{
+			name = "WartimeConscription",
+			head = "Wartime Conscription",
+			desc = "Villagers gain +100% HP and +200% attack damage, but gather 30% slower",
+			icon = "icons\\races\\common\\units\\villager",
+		},
+		{
+			name = "GlassHouses",
+			head = "Glass Houses",
+			desc = "Military deal +100% damage; buildings (except Wonder) have 90% less HP",
+			icon = "icons\\races\\crucible_mode\\boons\\fabrication",
+		},
+		{
+			name = "UnitedFront",
+			head = "United Front",
+			desc = "Military units fighting alongside an ally gain +30% damage permanently. Monks heal 3x faster.",
+			icon = "icons\\races\\crucible_mode\\boons\\blessed_nourishment",
+		},
+	}
+
+	grantTeamBoon = {}
+
+	-- 1. Iron Skin -------------------------------------------------------
+	grantTeamBoon[1] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "military", "health_maximum_modifier", 1.30)
+			modifyUnitTypeForPlayer(pid, "military", "speed_maximum_modifier",  0.80)
+		end
+	end
+
+	-- 2. Berserker Frenzy -----------------------------------------------
+	grantTeamBoon[2] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "military", "speed_maximum_modifier",  1.50)
+			modifyUnitTypeForPlayer(pid, "military", "health_maximum_modifier", 0.70)
+		end
+	end
+
+	-- 3. Quick March -----------------------------------------------------
+	grantTeamBoon[3] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "military", "speed_maximum_modifier", 1.25)
+			modifyUnitTypeForPlayer(pid, "villager", "speed_maximum_modifier", 1.25)
+		end
+	end
+
+	-- 4. War Chest -------------------------------------------------------
+	grantTeamBoon[4] = function(playerIDs)
+		for _, p in pairs(playerIDs) do
+			Player_AddResource(p, RT_Food,  1500)
+			Player_AddResource(p, RT_Wood,  1500)
+			Player_AddResource(p, RT_Gold,  1500)
+			Player_AddResource(p, RT_Stone, 1500)
+		end
+	end
+
+	-- 5. Mighty Keeps ----------------------------------------------------
+	-- In Coop Crucible, defender keeps are built mid-game (the keeps at
+	-- game start belong to the enemy). So we register a global
+	-- ConstructionComplete handler that applies the buff to each new keep
+	-- as it's built, AND apply once to any keeps the defender already has
+	-- (rare, but cheap to check).
+	grantTeamBoon[5] = function(playerIDs)
+		ensureConstructionHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			-- Catch any keeps the defender already has at this moment.
+			local keepEG = Player_GetAllEntitiesFromType(pid, "scar_keep")
+			EGroup_FilterUnderConstruction(keepEG, FILTER_REMOVE)
+			if EGroup_Count(keepEG) > 0 then
+				Modify_WeaponRange(keepEG, "hardpoint_01", 1.50)
+				Modify_EntityMaxHealth(keepEG, 0.75, MUT_Multiplication)
+			end
+			-- Flag for the GE handler to catch future construction.
+			teamBoon_keepBuffs[pid] = true
+		end
+	end
+
+	-- 6. Bountiful Strain ------------------------------------------------
+	-- 0.10 = 10% of original HP, i.e. -90% reduction. Brutal but flavorful.
+	grantTeamBoon[6] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_food",  1.30)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_wood",  1.30)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_gold",  1.30)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_stone", 1.30)
+			modifyUnitTypeForPlayer(pid, "villager", "health_maximum_modifier", 0.10)
+		end
+	end
+
+	-- 7. Mighty Cavalry --------------------------------------------------
+	-- Cost modifiers raise food + gold (cav's primary costs in AOE4).
+	grantTeamBoon[7] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "cavalry", "health_maximum_modifier", 1.30)
+			modifyUnitTypeForPlayer(pid, "cavalry", "speed_maximum_modifier",  1.20)
+			modifyUnitTypeForPlayer(pid, "cavalry", "resource_entity_cost_food", 1.40)
+			modifyUnitTypeForPlayer(pid, "cavalry", "resource_entity_cost_gold", 1.40)
+		end
+	end
+
+	-- 8. Shield Wall -----------------------------------------------------
+	grantTeamBoon[8] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "spearman", "health_maximum_modifier", 1.60)
+			modifyUnitTypeForPlayer(pid, "spearman", "speed_maximum_modifier", 0.75)
+		end
+	end
+
+	-- 9. Frontier Workers ------------------------------------------------
+	grantTeamBoon[9] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			modifyUnitTypeForPlayer(pid, "villager", "speed_maximum_modifier", 2.00)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_food",  0.90)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_wood",  0.90)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_gold",  0.90)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_stone", 0.90)
+		end
+	end
+
+	-- 11. Foot Soldier's Oath -------------------------------------------
+	-- Melee infantry +150% HP and +50% damage. Cannot train ranged, cav,
+	-- or siege.
+	grantTeamBoon[11] = function(playerIDs)
+		ensureBuildHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			applyModifierToEBPs(pid, isMeleeInfEBP, "health_maximum_modifier", 2.50)
+			inflateCostForEBPs(pid, isRangedInfEBP, 10.99)
+			inflateCostForEBPs(pid, isCavEBP,       10.99)
+			inflateCostForEBPs(pid, isSiegeEBP,     10.99)
+			setUnitMods(pid, { meleeDamage = 1.50 })
+
+			-- Apply damage buff to any existing melee infantry too.
+			local sg = Player_GetSquadsFromType(pid, "military")
+			SGroup_Filter(sg, meleeInf, FILTER_KEEP)
+			if SGroup_Count(sg) > 0 then
+				Modify_WeaponDamage(sg, "hardpoint_01", 1.50)
+			end
+		end
+	end
+
+	-- 12. Archer's Pact -------------------------------------------------
+	-- Ranged infantry +100% HP, +100% range, +25% damage. Cannot train
+	-- melee, cav, or siege.
+	grantTeamBoon[12] = function(playerIDs)
+		ensureBuildHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			applyModifierToEBPs(pid, isRangedInfEBP, "health_maximum_modifier", 2.00)
+			inflateCostForEBPs(pid, isMeleeInfEBP, 10.99)
+			inflateCostForEBPs(pid, isCavEBP,      10.99)
+			inflateCostForEBPs(pid, isSiegeEBP,    10.99)
+			setUnitMods(pid, { archerRange = 2.00, rangedDamage = 1.25 })
+
+			-- Apply range + damage to any existing ranged infantry too.
+			local sg = Player_GetSquadsFromType(pid, "military")
+			SGroup_Filter(sg, rangedInf, FILTER_KEEP)
+			if SGroup_Count(sg) > 0 then
+				Modify_WeaponRange(sg, "hardpoint_01", 2.00)
+				Modify_WeaponDamage(sg, "hardpoint_01", 1.25)
+			end
+		end
+	end
+
+	-- 13. Cavalier's Path -----------------------------------------------
+	-- Cavalry +80% HP, +30% speed, +25% damage. Cannot train melee or ranged.
+	grantTeamBoon[13] = function(playerIDs)
+		ensureBuildHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			applyModifierToEBPs(pid, isCavEBP, "health_maximum_modifier", 1.80)
+			applyModifierToEBPs(pid, isCavEBP, "speed_maximum_modifier",  1.30)
+			inflateCostForEBPs(pid, isMeleeInfEBP, 10.99)
+			inflateCostForEBPs(pid, isRangedInfEBP, 10.99)
+			setUnitMods(pid, { cavDamage = 1.25 })
+
+			local sg = Player_GetSquadsFromType(pid, "military")
+			SGroup_Filter(sg, cav, FILTER_KEEP)
+			if SGroup_Count(sg) > 0 then
+				Modify_WeaponDamage(sg, "hardpoint_01", 1.25)
+			end
+		end
+	end
+
+	-- 14. Sacred Site ---------------------------------------------------
+	-- Each defender TC emits a heal aura: every 3s, squads within 30 tiles
+	-- of any TC heal by +10% HP. Position your forces near a TC to make
+	-- use of it. Trade-off: all TCs lose 30% HP.
+	grantTeamBoon[14] = function(playerIDs)
+		teamBoon_sacredSiteDefenders = playerIDs
+		for _, pid in pairs(playerIDs) do
+			-- "town_center" covers both the starting capital and any
+			-- secondary TCs the player has built.
+			local tcEG = Player_GetAllEntitiesFromType(pid, "town_center")
+			if EGroup_Count(tcEG) > 0 then
+				Modify_EntityMaxHealth(tcEG, 0.70, MUT_Multiplication)
+			end
+		end
+		ensureSacredSiteRuleRegistered()
+	end
+
+	-- 15. Blitz Doctrine -----------------------------------------------
+	-- Military trains 3x faster, costs +50% more across all unit types.
+	grantTeamBoon[15] = function(playerIDs)
+		for _, pid in pairs(playerIDs) do
+			pcall(Modify_PlayerProductionRate, pid, 3.0)
+			-- Cost inflation across all military categories
+			for _, predicate in ipairs({ isMeleeInfEBP, isRangedInfEBP, isCavEBP, isSiegeEBP }) do
+				applyModifierToEBPs(pid, predicate, "resource_entity_cost_food", 1.50)
+				applyModifierToEBPs(pid, predicate, "resource_entity_cost_wood", 1.50)
+				applyModifierToEBPs(pid, predicate, "resource_entity_cost_gold", 1.50)
+				applyModifierToEBPs(pid, predicate, "resource_entity_cost_stone", 1.50)
+			end
+		end
+	end
+
+	-- 16. Hold The Line --------------------------------------------------
+	-- Activates the per-tick scanner. The scanner gives any defender squad
+	-- within 20 tiles of a TC/Keep a permanent +60% HP / +30% damage buff.
+	grantTeamBoon[16] = function(playerIDs)
+		teamBoon_holdTheLineActive = true
+		refreshDefenderCache()
+		ensureBuffsTickRegistered()
+	end
+
+	-- 17. Bounty Hunter -------------------------------------------------
+	-- Registers the GE_EntityKilled hook and flags these defenders for
+	-- the bounty payout. Also slows villagers by 15% to balance.
+	grantTeamBoon[17] = function(playerIDs)
+		ensureBountyHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			teamBoon_bountyHunterPlayers[pid] = true
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_food",  0.85)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_wood",  0.85)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_gold",  0.85)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_stone", 0.85)
+		end
+	end
+
+	-- 18. Berserker Pact ------------------------------------------------
+	-- Activates the per-tick scanner. Squads with HP < 30% gain a one-time
+	-- permanent +100% damage buff. Encourages risky engagements.
+	grantTeamBoon[18] = function(playerIDs)
+		teamBoon_berserkActive = true
+		refreshDefenderCache()
+		ensureBuffsTickRegistered()
+	end
+
+	-- 19. Wartime Conscription -----------------------------------------
+	-- Villagers +100% HP, +200% damage (via GE hook for new ones, direct
+	-- apply for existing). Gather rate -30%.
+	grantTeamBoon[19] = function(playerIDs)
+		ensureBuildHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			applyModifierToEBPs(pid, isVillagerEBP, "health_maximum_modifier", 2.00)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_food",  0.70)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_wood",  0.70)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_gold",  0.70)
+			modifyUnitTypeForPlayer(pid, "villager", "resource_entity_harvest_rate_stone", 0.70)
+			setUnitMods(pid, { villagerDamage = 3.00 })
+
+			-- Apply damage to existing villagers
+			local sg = Player_GetSquadsFromType(pid, "villager")
+			if SGroup_Count(sg) > 0 then
+				pcall(Modify_WeaponDamage, sg, "hardpoint_01", 3.00)
+			end
+		end
+	end
+
+	-- 20. Glass Houses --------------------------------------------------
+	-- Military deal +100% damage. All buildings EXCEPT the wonder have
+	-- -90% HP. Forces aggressive field battles -- you can't turtle
+	-- because every defensive structure (keeps, outposts, TCs) crumbles
+	-- fast. The wonder stays full HP because it's the loss condition.
+	grantTeamBoon[20] = function(playerIDs)
+		ensureBuildHookRegistered()
+		for _, pid in pairs(playerIDs) do
+			-- Building HP -90% (everything except wonder)
+			applyModifierToEBPsRaw(pid, isBuildingNonWonderEBP,
+				"health_maximum_modifier", 0.10)
+			-- Military +100% damage via GE hook + direct for existing
+			setUnitMods(pid, { allMilDamage = 2.00 })
+			local sg = Player_GetSquadsFromType(pid, "military")
+			if SGroup_Count(sg) > 0 then
+				pcall(Modify_WeaponDamage, sg, "hardpoint_01", 2.00)
+			end
+		end
+	end
+
+	-- 21. United Front --------------------------------------------------
+	-- Per-tick scanner buffs any defender squad that has an allied squad
+	-- within 15 tiles (+30% damage permanent). Plus monks heal 3x faster
+	-- via the modifier approach (unverified -- visible debug cue will
+	-- tell us if it works).
+	grantTeamBoon[21] = function(playerIDs)
+		teamBoon_unitedFrontActive = true
+		refreshDefenderCache()
+		ensureBuffsTickRegistered()
+
+		teamBoon_dbgCue("United Front armed (allies-near-allies + monk heal)")
+		for _, pid in pairs(playerIDs) do
+			applyMonkHealBuff(pid)
+		end
+	end
+
+	-- 10. Giant Nest of Bees --------------------------------------------
+	-- Spawns the "unit_giant_nest_of_bees_rogue" blueprint near each
+	-- defender's Town Center. Crucible uses this same BP for the prison
+	-- side objective, so it's confirmed to exist in the game files.
+	grantTeamBoon[10] = function(playerIDs)
+		local bp = BP_GetSquadBlueprint("unit_giant_nest_of_bees_rogue")
+		if not bp then
+			UI_CreateEventCueClickable(-1, 20, 0, 30,
+				"Giant Nest of Bees BP missing -- boon skipped",
+				Loc_Empty(), "high_priority",
+				"icons\\event_queue_high_priority_large", "",
+				255, 0, 0, 255, ECV_Queue | ECV_Title, nothing)
+			return
+		end
+		local beeSG = SGroup_CreateIfNotFound("teamBoon_GiantBees")
+		for _, pid in pairs(playerIDs) do
+			local tcs = Player_GetAllEntitiesFromType(pid, "town_center_capital")
+			if EGroup_Count(tcs) > 0 then
+				local tcPos = EGroup_GetPosition(tcs)
+				local spawnPos = Util_GetOffsetPosition(tcPos, 6, 6)
+				UnitEntry_DeploySquads(pid, beeSG,
+					{ { sbp = bp, numSquads = 1 } }, spawnPos)
+			end
+		end
+	end
+
+	print("Number of team boons: " .. tostring(#teamBoons))
+end
+
+-- ----------------------------------------------------------------
+-- Debug heartbeat
+-- ----------------------------------------------------------------
+-- Fires every 60 seconds and surfaces a cue with the current game time,
+-- squad counts per defender, and any per-tick error counters that have
+-- ticked up. The intent is twofold:
+--   1. If the game crashes, the LAST heartbeat tells us roughly when.
+--      (e.g. "DBG 26:00 squads=[148,132]" then nothing more -> crash
+--      happened sometime in the next minute.)
+--   2. Watching squad counts grow gives a sanity check on memory /
+--      iteration pressure -- if one defender ends up at 400+ squads,
+--      Sacred Site's per-tick iteration may be the bottleneck.
+function teamBoon_heartbeat()
+	if not DEBUG_MODE then return end
+	local ok, err = pcall(function()
+		local gameTime = World_GetGameTime()
+		local minutes = math.floor(gameTime / 60)
+		local seconds = math.floor(gameTime % 60)
+
+		local squadCounts = {}
+		for i = 1, World_GetPlayerCount() do
+			local p = World_GetPlayerAt(i)
+			if Player_IsHuman(p) then
+				local sg = Player_GetSquads(p)
+				table.insert(squadCounts, tostring(SGroup_Count(sg)))
+			end
+		end
+
+		local errors = ""
+		if (teamBoon_sacredSiteErrorCount or 0) > 0 then
+			errors = errors .. " healErr=" .. teamBoon_sacredSiteErrorCount
+		end
+		if (teamBoon_buildHookErrorCount or 0) > 0 then
+			errors = errors .. " buildErr=" .. teamBoon_buildHookErrorCount
+		end
+
+		teamBoon_dbgCue(
+			string.format("%d:%02d squads=[%s]%s",
+				minutes, seconds,
+				table.concat(squadCounts, ","),
+				errors))
+	end)
+	if not ok then
+		teamBoon_dbgError("heartbeat: " .. tostring(err))
+	end
+end
+
+local _teamBoonHeartbeatRegistered = false
+function ensureHeartbeatRegistered()
+	if _teamBoonHeartbeatRegistered then return end
+	if type(Rule_AddInterval) ~= "function" then return end
+	Rule_AddInterval(teamBoon_heartbeat, 60)
+	_teamBoonHeartbeatRegistered = true
+end
